@@ -8,33 +8,84 @@
 #include "USBMSC.h"
 #include "esp32-hal-tinyusb.h" // usb_persist_restart
 #include <SD.h>
+#include <atomic>
+
+// TinyUSB: a read/write callback may return this and finish later with tud_msc_async_io_done().
+// Doing the sector IO here, on the USB task, makes SD.readRAW() fail; the stack then tells the
+// host the medium is not present. The same calls succeed on the main task (Wi-Fi file IO).
+enum {
+    kMscBusy = 0,
+    kMscError = -1,
+    kMscAsync = -2,
+};
+extern "C" bool tud_msc_async_io_done(int32_t bytes_io, bool in_isr);
 
 USBCDC USBSerial;
 static USBMSC msc;
 static bool s_mscReady = false;
 
-// MSC serves the SD card's raw 512-byte sectors straight from the SPI SD driver. Host
-// transfers are sector-aligned, so `offset` is 0 and bufsize is a multiple of the sector
-// size. The display is idle while USB drive mode is held, so the shared SPI bus is ours.
-static int32_t mscRead(uint32_t lba, uint32_t offset, void *buffer, uint32_t bufsize) {
-    (void)offset;
+struct MscXfer {
+    std::atomic<bool> pending{false};
+    bool isWrite = false;
+    uint32_t lba = 0;
+    uint8_t *buf = nullptr;
+    uint32_t len = 0;
+};
+static MscXfer s_xfer;
+
+static bool rawRead(uint8_t *dst, uint32_t lba) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (SD.readRAW(dst, lba)) return true;
+    }
+    return false;
+}
+
+static bool rawWrite(uint8_t *src, uint32_t lba) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (SD.writeRAW(src, lba)) return true;
+    }
+    return false;
+}
+
+// Host transfers are sector-aligned, so `offset` is 0 and bufsize is a multiple of the sector size.
+static int32_t runXfer(bool isWrite, uint32_t lba, uint8_t *buf, uint32_t bufsize) {
     const uint32_t ss = SD.sectorSize();
-    if (!ss) return -1;
+    if (!ss || (bufsize % ss)) return kMscError;
     const uint32_t count = bufsize / ss;
-    uint8_t *out = (uint8_t *)buffer;
-    for (uint32_t i = 0; i < count; ++i)
-        if (!SD.readRAW(out + i * ss, lba + i)) return -1;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t *p = buf + i * ss;
+        if (isWrite ? !rawWrite(p, lba + i) : !rawRead(p, lba + i)) return kMscError;
+    }
     return (int32_t)bufsize;
 }
 
-static int32_t mscWrite(uint32_t lba, uint32_t offset, uint8_t *buffer, uint32_t bufsize) {
+static int32_t queueXfer(bool isWrite, uint32_t lba, uint32_t offset, uint8_t *buf, uint32_t bufsize) {
     (void)offset;
-    const uint32_t ss = SD.sectorSize();
-    if (!ss) return -1;
-    const uint32_t count = bufsize / ss;
-    for (uint32_t i = 0; i < count; ++i)
-        if (!SD.writeRAW(buffer + i * ss, lba + i)) return -1;
-    return (int32_t)bufsize;
+    if (s_xfer.pending.load(std::memory_order_acquire)) return kMscBusy;
+    s_xfer.isWrite = isWrite;
+    s_xfer.lba = lba;
+    s_xfer.buf = buf;
+    s_xfer.len = bufsize;
+    s_xfer.pending.store(true, std::memory_order_release);
+    return kMscAsync;
+}
+
+static int32_t mscRead(uint32_t lba, uint32_t offset, void *buffer, uint32_t bufsize) {
+    return queueXfer(false, lba, offset, (uint8_t *)buffer, bufsize);
+}
+
+static int32_t mscWrite(uint32_t lba, uint32_t offset, uint8_t *buffer, uint32_t bufsize) {
+    return queueXfer(true, lba, offset, buffer, bufsize);
+}
+
+bool usbMscPump() {
+    if (!s_xfer.pending.load(std::memory_order_acquire)) return false;
+    const int32_t n = runXfer(s_xfer.isWrite, s_xfer.lba, s_xfer.buf, s_xfer.len);
+    // Complete before clearing pending, so a callback that arrives now sees BUSY instead of
+    // starting a second async transfer on a buffer TinyUSB still owns.
+    tud_msc_async_io_done(n, false);
+    s_xfer.pending.store(false, std::memory_order_release);
+    return true;
 }
 
 static bool mscStartStop(uint8_t power_condition, bool start, bool load_eject) {
@@ -86,17 +137,23 @@ void usbDriveEnter() {
         return;
     }
     uiUsbScreen(0);
-    usbDrivePresent(true); // the SD now shows up as a drive on the PC
+    usbDrivePresent(true);
 
     inputDrain();
     const uint32_t t0 = millis();
     for (;;) {
+        // Sector IO and the panel share SPI, so never draw while a transfer is queued.
+        if (usbMscPump()) {
+            if (inputPoll() == EV_BACK) break;
+            continue;
+        }
         if (inputPoll() == EV_BACK) break;
         const int frame = (int)((millis() - t0) / (uint32_t)uiCatDelayMs(CAT_ID_SLEEP));
-        uiUsbScreen(frame); // big animated sleeping cat
+        uiUsbScreen(frame);
         delay(30);
     }
 
+    usbMscPump();
     usbDrivePresent(false);
     delay(400);     // settle: let the host notice the eject + any transfer finish
     sdInvalidate(); // mark stale; re-scans lazily on the next Install (no SD.end on this path)

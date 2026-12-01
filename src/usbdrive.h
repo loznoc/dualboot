@@ -21,6 +21,12 @@ void usbDriveEnter();
 // must stand down for the duration.
 bool usbDriveActive();
 
+// Finish a sector transfer queued by the USB task. Sector IO has to run on this task:
+// SD.readRAW() from the TinyUSB callback fails, and the host then reports the card as absent.
+// Returns true if a transfer was completed. Call it from any loop that can run while the
+// card is handed over.
+bool usbMscPump();
+
 // Low-level: show/hide the SD to the PC (used by the serial console for testing).
 void usbDrivePresent(bool on);
 
