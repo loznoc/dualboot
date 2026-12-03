@@ -173,8 +173,21 @@ static void handleLine(String cmd) {
     } else if (cmd == "usboff") {
         usbDrivePresent(false);
         USBSerial.println("usb: media absent");
+    } else if (cmd == "usbstat") {
+        const UsbMscStats &st = usbMscStats();
+        USBSerial.printf("usb: active=%d reads=%u writes=%u ioerr=%u rejected=%u busy=%u dropped=%u maxwait=%ums maxio=%ums\n",
+                         usbDriveActive() ? 1 : 0, (unsigned)st.reads, (unsigned)st.writes, (unsigned)st.ioErrors,
+                         (unsigned)st.rejected, (unsigned)st.busy, (unsigned)st.dropped, (unsigned)st.maxWaitMs,
+                         (unsigned)st.maxIoMs);
+        USBSerial.printf("usb: oor=%u lastoor=%u reinits=%u\n", (unsigned)st.outOfRange, (unsigned)st.lastOorLba,
+                         (unsigned)st.reinits);
+        for (uint32_t i = 0; i < (uint32_t)UsbMscStats::kRecent && i < st.recentHead; ++i) {
+            const UsbMscStats::Req &q = st.recent[(st.recentHead - 1 - i) % UsbMscStats::kRecent];
+            USBSerial.printf("  %c lba=%u n=%u %s\n", q.write ? 'W' : 'R', (unsigned)q.lba, (unsigned)q.sectors,
+                             q.ok ? "ok" : "FAIL");
+        }
     } else if (cmd == "help") {
-        USBSerial.println("commands: flash <slot> <size> | name <1-3> <text> | wifi <ssid> [pass] | info | sd | themes | bat | usbon | usboff | download | help");
+        USBSerial.println("commands: flash <slot> <size> | name <1-3> <text> | wifi <ssid> [pass] | info | sd | themes | bat | usbon | usboff | usbstat | download | help");
     } else if (cmd == "info") {
         // Every slot, not just the filled ones: "installed" comes from the image magic byte at
         // the start of the partition, so this shows exactly what the menu decides from.

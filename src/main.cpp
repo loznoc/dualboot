@@ -28,7 +28,9 @@ SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 // Idle work for every menu: the serial console plus the web portal, so screen mirroring and the
 // web remote keep working while you navigate the UI normally.
 static void uiIdle() {
-    usbMscPump(); // covers the serial "usbon" path, which hands over the card outside the USB screen
+    // Covers the serial "usbon" path, which hands the card over outside the USB screen: while the
+    // host is transferring, serve it back to back rather than one chunk per menu frame.
+    if (usbDriveActive()) usbMscService(2, 200);
     serialConsolePoll();
     webPortalPoll();
 }
